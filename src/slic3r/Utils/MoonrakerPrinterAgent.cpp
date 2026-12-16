@@ -92,6 +92,43 @@ namespace net       = boost::asio;
 namespace ssl       = net::ssl;
 using tcp           = net::ip::tcp;
 
+// GUI_App::select_machine() substitutes this access code when the printer has no API key configured, because the
+// device manager expects a non-empty one. It is not a credential and must never be sent to Moonraker.
+constexpr const char* PLACEHOLDER_ACCESS_CODE = "88888888";
+
+// A spool's material ("PLA") matches many presets, and PresetCollection::filament_id_by_type() returns whichever comes
+// first in list order, which can be a special-effect variant such as "PLA Glow". Prefer the plain presets
+// ("Generic PLA", "PLA Basic") and only fall back to that lookup when none is visible and compatible.
+std::string pick_filament_id_for_type(const Slic3r::PresetCollection& filaments, const std::string& filament_type, const std::string& product_name = std::string())
+{
+    // An exact product name reported by the printer (e.g. "Bambu PLA Basic") wins over the generic type match.
+    const std::string product = boost::to_lower_copy(boost::trim_copy(product_name));
+    if (!product.empty()) {
+        for (const auto& p : filaments.get_presets()) {
+            if (!p.is_visible || !p.is_compatible || !p.is_system || p.filament_id.empty() || filaments.get_preset_base(p) != &p)
+                continue;
+            std::string name = p.name.substr(0, p.name.find('@'));
+            boost::trim(name);
+            if (boost::to_lower_copy(name) == product)
+                return p.filament_id;
+        }
+    }
+    const std::string type = boost::to_lower_copy(boost::trim_copy(filament_type));
+    for (const auto& p : filaments.get_presets()) {
+        if (!p.is_visible || !p.is_compatible || !p.is_system || p.filament_id.empty() || filaments.get_preset_base(p) != &p)
+            continue;
+        if (boost::to_lower_copy(p.config.opt_string("filament_type", 0u)) != type)
+            continue;
+        // Compare the name without its "@printer" suffix.
+        std::string name = p.name.substr(0, p.name.find('@'));
+        boost::trim(name);
+        boost::to_lower(name);
+        if (name == type || boost::ends_with(name, "generic " + type) || boost::ends_with(name, type + " basic"))
+            return p.filament_id;
+    }
+    return filaments.filament_id_by_type(filament_type);
+}
+
 struct WsEndpoint
 {
     std::string host;
@@ -535,8 +572,44 @@ int MoonrakerPrinterAgent::start_local_print(PrintParams params, OnUpdateStatusF
     return BAMBU_NETWORK_SUCCESS;
 }
 
-bool MoonrakerPrinterAgent::print_uploaded_file(const PrintParams& /*params*/, const std::string& filename)
+std::string MoonrakerPrinterAgent::build_lane_map_script(const std::string& ams_mapping)
 {
+    const auto mapping = nlohmann::json::parse(ams_mapping, nullptr, false);
+    if (!mapping.is_array())
+        return {};
+
+    // SET_MAP swaps the T-number with the lane that currently holds it, so applying the entries in
+    // order from a 1:1 map never displaces a lane that was already set (their T-numbers differ).
+    std::string script;
+    std::vector<bool> lane_used(4, false);
+    bool needs_map = false;
+    for (int filament = 0; filament < int(mapping.size()) && filament < 4; ++filament) {
+        if (!mapping[filament].is_number_integer())
+            continue;
+        const int lane = mapping[filament].get<int>();
+        if (lane < 0 || lane >= 4 || lane_used[lane])
+            continue;
+        lane_used[lane] = true;
+        if (lane != filament)
+            needs_map = true;
+        script += "\nSET_MAP LANE=extruder" + std::to_string(lane) + " MAP=T" + std::to_string(filament);
+    }
+    if (!needs_map)
+        return {};
+    // Start from the default 1:1 map so a stale map from an earlier job cannot leak in.
+    return "AFC_RESET_MAPPING RUNOUT=no" + script;
+}
+
+bool MoonrakerPrinterAgent::print_uploaded_file(const PrintParams& params, const std::string& filename)
+{
+    // The firmware reads the lane map when the job starts, so it has to be set before the print starts.
+    // A failure is fatal: starting anyway would print with the wrong tool.
+    const std::string map_script = build_lane_map_script(params.ams_mapping);
+    if (!map_script.empty()) {
+        BOOST_LOG_TRIVIAL(info) << "MoonrakerPrinterAgent: applying lane map before print: " << map_script;
+        if (!send_gcode_sync(device_info.dev_id, map_script))
+            return false;
+    }
     // Let Moonraker handle print startup, including printer-specific preparation.
     std::string response;
     return send_jsonrpc_command(device_info.base_url, device_info.api_key,
@@ -1090,7 +1163,11 @@ bool MoonrakerPrinterAgent::fetch_moonraker_filament_data(std::vector<AmsTrayDat
         if (tray.tray_info_idx.empty() && bundle)
             tray.tray_info_idx = bundle->filaments.filament_id_by_type(tray.tray_type);
         if (tray.tray_info_idx.empty())
-            tray.tray_info_idx = map_filament_type_to_generic_id(tray.tray_type);
+            tray.tray_info_idx = bundle
+                ? pick_filament_id_for_type(bundle->filaments, tray.tray_type, safe_json_string(lane_obj, "helix_product_name"))
+                : map_filament_type_to_generic_id(tray.tray_type);
+        BOOST_LOG_TRIVIAL(info) << "MoonrakerPrinterAgent: lane " << lane_index << " material=" << tray.tray_type
+                                << " product=" << safe_json_string(lane_obj, "helix_product_name") << " -> filament_id=" << tray.tray_info_idx;
 
         max_lane_index = std::max(max_lane_index, lane_index);
         trays.push_back(tray);
@@ -1216,9 +1293,9 @@ bool MoonrakerPrinterAgent::fetch_hh_filament_info(std::vector<AmsTrayData>& tra
         tray.has_filament = true;
 
         auto* bundle = GUI::wxGetApp().preset_bundle;
-        tray.tray_info_idx = bundle ? bundle->filaments.filament_id_by_type(tray.tray_type) : std::string();
-        if (tray.tray_info_idx.empty())
-            tray.tray_info_idx = map_filament_type_to_generic_id(tray.tray_type);
+        tray.tray_info_idx = bundle
+            ? pick_filament_id_for_type(bundle->filaments, tray.tray_type)
+            : map_filament_type_to_generic_id(tray.tray_type);
 
         max_lane_index = std::max(max_lane_index, gate_idx);
         trays.push_back(tray);
@@ -1348,7 +1425,9 @@ bool MoonrakerPrinterAgent::init_device_info(const std::string& dev_id, const st
     }
 
     device_info.dev_ip     = dev_ip;
-    device_info.api_key    = password;
+    // Moonraker answers 401 to a request that carries an invalid X-Api-Key, even from a trusted client, so only
+    // forward a key the user actually configured.
+    device_info.api_key    = password == PLACEHOLDER_ACCESS_CODE ? std::string() : password;
     device_info.base_url   = normalize_base_url(use_ssl, dev_ip, port);
     device_info.dev_id     = dev_id;
     device_info.version    = "";
